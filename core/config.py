@@ -27,6 +27,9 @@ DEFAULT_MOVIES_CID = "2557717596187131421"
 DEFAULT_TPDB_BASE = "https://api.theporndb.net"
 
 DEFAULT_PROTECTED_CATEGORIES = ["欧美刮削", "欧美刮削_01", "AV女优", "FC2", "我爱的AV", "无码刮削", "AdultMovie"]
+# 不参与专区治理（抽帧封面 / AI NFO / 清理失效 / NFO 重写）的专区：官方刮削或自有元数据的专区。
+# 它们不出现在「专区治理」里，STRM 同步与「官方刮削」照常。
+DEFAULT_GOVERNANCE_EXCLUDED = DEFAULT_PROTECTED_CATEGORIES + ["AI短剧", "真人擦边短剧", "有声小说"]
 
 COMPREHENSIVE_VIDEO_EXTS = {
     '.mp4', '.mkv', '.avi', '.wmv', '.mov', '.flv', '.webm', '.m4v',
@@ -100,6 +103,9 @@ def _apply_runtime_defaults(cfg: Dict[str, Any]) -> Dict[str, Any]:
     if not cfg.get("cookie"):
         cfg["cookie"] = load_cookie_from_env()
     cfg.setdefault("protected_categories", list(DEFAULT_PROTECTED_CATEGORIES))
+    if "governance_excluded" not in cfg:
+        # 旧配置：沿用以前的加锁列表（加锁已取消，加锁专区一律视为不治理）
+        cfg["governance_excluded"] = list(dict.fromkeys(list(cfg["protected_categories"]) + DEFAULT_GOVERNANCE_EXCLUDED))
     cfg.setdefault("ai_governance", default_ai_governance())
     cfg.setdefault("cover_threads", 3)
     cfg.setdefault("cd2_mount_path", DEFAULT_CD2_MOUNT_PATH)

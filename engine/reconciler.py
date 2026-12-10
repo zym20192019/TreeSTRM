@@ -12,6 +12,8 @@ import os
 import io
 import re
 import subprocess
+import tarfile
+import time
 import urllib.parse
 from typing import Callable, List, Optional, Tuple, Dict, Set
 from core.config import COMPREHENSIVE_VIDEO_EXTS, COMPREHENSIVE_SUBTITLE_EXTS
@@ -128,6 +130,141 @@ def parse_tree_1to1(content: str, target_dir_name: str = "成人", include_subs:
 
     push_log(f"解析成功！全量识别到正片视频: {len(matched_videos)} 部，外挂字幕: {len(matched_subs)} 轨")
     return matched_videos, matched_subs, ext_stats
+
+def _sshfs_mounts() -> List[Tuple[str, str]]:
+    """[(本地挂载点, user@host:远端目录)]"""
+    out = []
+    try:
+        with open("/proc/mounts", "r") as f:
+            for line in f:
+                parts = line.split()
+                if len(parts) >= 3 and parts[2] == "fuse.sshfs" and "@" in parts[0] and ":" in parts[0]:
+                    out.append((parts[1], parts[0]))
+    except Exception:
+        pass
+    return out
+
+
+def _sshfs_remote(path: str) -> Optional[Tuple[str, str, str]]:
+    """path 位于 SSHFS 挂载内时返回 (user@host, 本地前缀, 远端前缀)：本地前缀开头的路径换成远端前缀即远端路径。
+    只对最短的、落进挂载的前缀做 realpath（如 /Movies/TreeStrms → 挂载点），不逐个文件 realpath（SSHFS 上每次都要跨洋往返）。"""
+    mounts = _sshfs_mounts()
+    if not mounts:
+        return None
+    parts = os.path.abspath(path).split("/")
+    for k in range(2, len(parts) + 1):
+        prefix = "/".join(parts[:k])
+        rp = os.path.realpath(prefix)
+        for mp, target in mounts:
+            if rp == mp or rp.startswith(mp + "/"):
+                user_host, remote_base = target.split(":", 1)
+                return user_host, prefix, remote_base.rstrip("/") + rp[len(mp):]
+    return None
+
+
+def _ssh(user_host: str, command: str, data: bytes = b"", timeout: int = 600) -> bytes:
+    cmd = ["ssh", "-p", "22222", "-o", "BatchMode=yes", "-o", "ConnectTimeout=5", user_host, command]
+    return subprocess.run(cmd, input=data, stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=timeout, check=True).stdout
+
+
+def _to_remote(path: str, remote: Tuple[str, str, str]) -> str:
+    p = os.path.abspath(path)
+    if p != remote[1] and not p.startswith(remote[1] + "/"):
+        raise ValueError(f"路径不在 {remote[1]} 下: {p}")
+    return remote[2] + p[len(remote[1]):]
+
+
+# SSHFS 上每个文件操作要跨洋往返几次（23→142 约 0.25~0.6 秒/个），几千个文件逐个读写要一小时；
+# 下面三个批量操作把它们合成每批一次 ssh。远端失败时退回逐个操作，结果不变。
+_BULK_CHUNK = 2000
+
+
+def read_strms_bulk(paths: List[str]) -> Dict[str, Optional[str]]:
+    """批量读取 STRM 内容 {路径: 内容(strip 后)}，读不到为 None。"""
+    out: Dict[str, Optional[str]] = {}
+    remote = _sshfs_remote(paths[0]) if paths else None
+    if remote:
+        try:
+            for i in range(0, len(paths), _BULK_CHUNK):
+                chunk = paths[i:i + _BULK_CHUNK]
+                rpaths = [_to_remote(p, remote) for p in chunk]
+                # 每个文件输出「内容\0」，读不到输出单个 \1 再 \0；STRM 是 URL 文本，不含这两个字节
+                raw = _ssh(remote[0], "xargs -0 -r sh -c 'for f; do cat -- \"$f\" 2>/dev/null || printf \"\\001\"; printf \"\\000\"; done' _",
+                           b"\0".join(r.encode() for r in rpaths) + b"\0")
+                parts = raw.split(b"\0")
+                if len(parts) < len(chunk):
+                    raise RuntimeError(f"远端只返回 {len(parts)}/{len(chunk)} 个")
+                for p, c in zip(chunk, parts):
+                    out[p] = None if c == b"\x01" else c.decode("utf-8", "replace").strip()
+            return out
+        except Exception as e:
+            push_log(f"⚠️ 远程批量读取失败 ({e})，改为逐个读取...")
+    for p in paths:
+        out[p] = _read_strm(p)
+    return out
+
+
+def remove_files_bulk(paths: List[str]) -> int:
+    """批量删除文件，返回成功删除数。"""
+    if not paths:
+        return 0
+    remote = _sshfs_remote(paths[0])
+    if remote:
+        try:
+            n = 0
+            for i in range(0, len(paths), _BULK_CHUNK):
+                chunk = paths[i:i + _BULK_CHUNK]
+                rpaths = [_to_remote(p, remote) for p in chunk]
+                raw = _ssh(remote[0], "xargs -0 -r rm -fv --", b"\0".join(r.encode() for r in rpaths) + b"\0")
+                n += sum(1 for line in raw.splitlines() if line.strip())
+            return n
+        except Exception as e:
+            push_log(f"⚠️ 远程批量删除失败 ({e})，改为逐个删除...")
+    n = 0
+    for p in paths:
+        try:
+            os.remove(p)
+            n += 1
+        except Exception:
+            pass
+    return n
+
+
+def write_strms_bulk(items: Dict[str, str]) -> int:
+    """批量写入 STRM {路径: 内容}（覆盖已有、自动建目录），返回写入数。"""
+    if not items:
+        return 0
+    paths = list(items)
+    remote = _sshfs_remote(os.path.dirname(paths[0]) or paths[0])
+    if remote:
+        try:
+            n = 0
+            for i in range(0, len(paths), _BULK_CHUNK):
+                chunk = paths[i:i + _BULK_CHUNK]
+                buf = io.BytesIO()
+                now = time.time()
+                with tarfile.open(fileobj=buf, mode="w", format=tarfile.PAX_FORMAT) as tar:
+                    for p in chunk:
+                        data = items[p].encode("utf-8")
+                        ti = tarfile.TarInfo(_to_remote(p, remote).lstrip("/"))
+                        ti.size, ti.mode, ti.mtime = len(data), 0o644, now
+                        tar.addfile(ti, io.BytesIO(data))
+                _ssh(remote[0], "tar -x --no-same-owner -C / -f -", buf.getvalue())
+                n += len(chunk)
+            return n
+        except Exception as e:
+            push_log(f"⚠️ 远程批量写入失败 ({e})，改为逐个写入...")
+    n = 0
+    for p in paths:
+        try:
+            os.makedirs(os.path.dirname(p), exist_ok=True)
+            with open(p, "w", encoding="utf-8") as f:
+                f.write(items[p])
+            n += 1
+        except Exception:
+            pass
+    return n
+
 
 def scan_existing_strms_fast(output_dir: str) -> Set[str]:
     """
@@ -255,6 +392,10 @@ def plan_expected_strms(
     alt_conflicts: List[str] = []
     deferred_alts: List[Tuple[str, str]] = []
 
+    # 同名组的主 STRM 先一次性批量读出（以前逐个读，SSHFS 上 700 多组要好几分钟）
+    multi_targets = [target_of(d, f"{b}.strm") for (d, b), ms in groups.items() if len(ms) > 1]
+    current_of = read_strms_bulk([t for t in multi_targets if t in existing_local_strms])
+
     for (dirname, basename), members in groups.items():
         base_target = target_of(dirname, f"{basename}.strm")
         if len(members) == 1:
@@ -265,7 +406,7 @@ def plan_expected_strms(
         contents = {m: _strm_content(strm_prefix, m) for m in members}
         primary = None
         if base_target in existing_local_strms:
-            current = _read_strm(base_target)
+            current = current_of.get(base_target)
             primary = next((m for m in members if contents[m] == current), None)
             if primary is None:
                 repair_targets.add(base_target)
@@ -334,12 +475,7 @@ def sync_strms_pure_1to1(
             orphan_strms = set()
         if orphan_strms:
             push_log(f"发现 {len(orphan_strms)} 个云端已删除的过期 STRM，正在安全清理索引...")
-            for old_p in orphan_strms:
-                try:
-                    os.remove(old_p)
-                    v_deleted += 1
-                except Exception:
-                    pass
+            v_deleted = remove_files_bulk(sorted(orphan_strms))
             push_log(f"已成功清理 {v_deleted} 个过期无效 STRM 索引文件（元数据海报保持完整）！")
 
     total_to_process = len(expected_strms)
@@ -347,26 +483,21 @@ def sync_strms_pure_1to1(
 
     push_log("开始增量写入 STRM 播放索引...")
 
+    to_create: Dict[str, str] = {}
+    to_repair: Dict[str, str] = {}
     for target_path, content in expected_strms.items():
-        batch_count += 1
-
         if target_path not in existing_local_strms:
-            target_dir = os.path.dirname(target_path)
-            os.makedirs(target_dir, exist_ok=True)
-            try:
-                with open(target_path, "w", encoding="utf-8") as f:
-                    f.write(content)
-                v_created += 1
-            except Exception:
-                pass
+            to_create[target_path] = content
         elif target_path in repair_targets:
-            try:
-                with open(target_path, "w", encoding="utf-8") as f:
-                    f.write(content)
-                v_repaired += 1
-            except Exception:
-                pass
-        else:
+            to_repair[target_path] = content
+    if to_create or to_repair:
+        push_log(f"需新建 {len(to_create)} 个、修复 {len(to_repair)} 个 STRM，批量写入中...")
+    v_created = write_strms_bulk(to_create)
+    v_repaired = write_strms_bulk(to_repair)
+
+    for target_path in expected_strms:
+        batch_count += 1
+        if target_path in existing_local_strms and target_path not in repair_targets:
             v_skipped += 1
 
         if progress_callback:

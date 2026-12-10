@@ -401,7 +401,6 @@
                             <button class="chip active" data-filter="all">全部<span class="count"></span></button>
                             <button class="chip" data-filter="todo">待补齐<span class="count"></span></button>
                             <button class="chip" data-filter="active">进行中<span class="count"></span></button>
-                            <button class="chip" data-filter="locked">已加锁<span class="count"></span></button>
                         </div>
                         <select class="select" id="cat-sort">
                             <option value="name">按名称</option>
@@ -415,6 +414,7 @@
                         </label>
                         <button class="btn btn-sm" data-action="rescan" id="btn-rescan" title="重新统计本地磁盘上的 STRM / 封面 / NFO 数量">重新盘点</button>
                     </div>
+                    <div class="faint" id="cat-excluded" style="font-size:12px;padding:0 16px 8px"></div>
                     <div class="bulkbar hidden" id="bulkbar">
                         已选 <b id="bulk-count">0</b> 个专区
                         <button class="btn btn-sm btn-primary" data-action="bulk-gov">加入治理队列</button>
@@ -451,8 +451,10 @@
                 <div class="card">
                     <div class="card-head">
                         <h2>刮削任务</h2>
-                        <span class="faint" style="font-size:12px">在「专区治理」中点击专区的「官方刮削」加入队列，任务按顺序执行，服务重启后自动续跑</span>
+                        <span class="faint" style="font-size:12px">选专区加入队列，任务按顺序执行，服务重启后自动续跑</span>
                         <div class="spacer"></div>
+                        <select class="select" id="sc-cat" title="要刮削的专区"></select>
+                        <button class="btn btn-sm btn-primary" data-action="sc-add">官方刮削…</button>
                         <button class="btn btn-sm" data-action="sc-cancel" id="sc-btn-cancel" disabled>停止当前</button>
                         <button class="btn btn-sm btn-ghost" data-action="sc-clear-queue" id="sc-btn-clear" disabled>清空队列</button>
                     </div>
@@ -1222,7 +1224,15 @@ async function submitRule(e) {
 // =====================================================================
 async function loadCategories(refresh = false) {
     try {
-        state.categories = await api('/api/categories', { query: refresh ? { refresh: 'true' } : undefined });
+        const [cats, names] = await Promise.all([
+            api('/api/categories', { query: refresh ? { refresh: 'true' } : undefined }),
+            api('/api/categories/names').catch(() => ({ all: [], excluded: [] })),
+        ]);
+        state.categories = cats;
+        state.catNames = names;
+        const ex = names.excluded || [];
+        $('#cat-excluded').textContent = ex.length
+            ? `不参与专区治理（官方刮削 / 自有元数据，STRM 同步照常；刮削在「官方刮削」页）：${ex.join('、')}` : '';
         // 清理已不存在或已不可选的勾选项
         const selectable = new Set(state.categories.filter(isSelectable).map(c => c.name));
         state.selected.forEach(n => { if (!selectable.has(n)) state.selected.delete(n); });
@@ -1233,9 +1243,9 @@ async function loadCategories(refresh = false) {
 }
 
 const isActive = c => c.status_state === 'running' || c.status_state === 'queued';
-const isTodo = c => !c.is_scraped && (c.cover_count < c.video_count || c.nfo_count < c.video_count);
-const isSelectable = c => !c.is_scraped && !isActive(c);
-const FILTERS = { all: () => true, todo: isTodo, active: isActive, locked: c => c.is_scraped };
+const isTodo = c => c.cover_count < c.video_count || c.nfo_count < c.video_count;
+const isSelectable = c => !isActive(c);
+const FILTERS = { all: () => true, todo: isTodo, active: isActive };
 
 function visibleCategories() {
     const q = state.catSearch.toLowerCase();
@@ -1277,22 +1287,14 @@ function renderCategories() {
             } else if (c.status_state === 'queued') {
                 status = `<span class="tag tag-warn">${esc(c.type_desc || '排队中')}</span>`;
                 actions = `<button class="btn btn-sm" data-action="cat-dequeue" data-cat="${name}">取消排队</button>`;
-            } else if (c.is_scraped) {
-                status = '<span class="tag tag-ok">已加锁</span>';
-                actions = `
-                    <button class="btn btn-sm" data-action="cat-scrape" data-cat="${name}" title="从官方站点与 ThePornDB 刮削海报和 NFO">官方刮削</button>
-                    <button class="btn btn-sm" data-action="cat-lock" data-cat="${name}" title="解锁后可进行 AI 治理、抽帧与清理失效">解锁</button>`;
             } else {
                 status = isTodo(c) ? '<span class="tag">待补齐</span>' : '<span class="tag tag-ok">已完整</span>';
                 actions = `
                     <button class="btn btn-sm btn-primary" data-action="cat-gov" data-cat="${name}" data-max="0" title="补齐全部缺失的 NFO 与封面">查漏补缺</button>
                     <button class="btn btn-sm" data-action="cat-gov" data-cat="${name}" data-max="50" title="只处理前 50 部，用于试跑">试跑 50</button>
-                    <button class="btn btn-sm" data-action="cat-scrape" data-cat="${name}" title="从官方站点与 ThePornDB 刮削海报和 NFO">官方刮削</button>
-                    <button class="btn btn-sm" data-action="cat-lock" data-cat="${name}" title="加锁后不再参与 AI 治理、抽帧、清理失效与 NFO 重写，保护已有的官方元数据（STRM 同步照常）">加锁</button>`;
+                    `;
             }
-            if (!c.is_scraped) {
-                actions += `<button class="btn btn-sm btn-ghost btn-danger" data-action="cat-clean" data-cat="${name}" title="删除没有对应 STRM 的孤立 NFO 与图片">清理失效</button>`;
-            }
+            actions += `<button class="btn btn-sm btn-ghost btn-danger" data-action="cat-clean" data-cat="${name}" title="删除没有对应 STRM 的孤立 NFO 与图片">清理失效</button>`;
             const selectable = isSelectable(c);
             return `<tr>
                 <td>${selectable ? `<input type="checkbox" class="check" data-select="${name}" ${state.selected.has(c.name) ? 'checked' : ''}>` : ''}</td>
@@ -1416,7 +1418,21 @@ function identText(info) {
         + (extra.length ? ` <span class="faint">${esc(extra.join(' '))}</span>` : '');
 }
 
+async function fillScrapeCategories() {
+    try {
+        const names = await api('/api/categories/names');
+        const ex = new Set(names.excluded || []);
+        const opt = n => `<option value="${esc(n)}">${esc(n)}</option>`;
+        const sel = $('#sc-cat');
+        const cur = sel.value;
+        sel.innerHTML = `<optgroup label="官方刮削专区">${(names.excluded || []).filter(n => n !== '有声小说').map(opt).join('')}</optgroup>`
+            + `<optgroup label="其他专区">${(names.all || []).filter(n => !ex.has(n)).map(opt).join('')}</optgroup>`;
+        if (cur) sel.value = cur;
+    } catch (e) { /* 列表拿不到时保持原样 */ }
+}
+
 async function loadScraper() {
+    fillScrapeCategories();
     await Promise.all([loadScraperStatus(), loadScraperItems(), state.scSettings ? null : loadScraperSettings()]);
 }
 
@@ -1706,16 +1722,7 @@ async function cleanCategory(category, button) {
     });
 }
 
-async function toggleLock(category, button) {
-    await withBusy(button, async () => {
-        try {
-            const res = await api('/api/categories/toggle_lock', { method: 'POST', query: { category } });
-            toast(res.is_scraped ? `已加锁「${category}」` : `已解锁「${category}」`, 'ok');
-            state.selected.delete(category);
-            loadCategories();
-        } catch (e) { toast(`操作失败：${e.message}`, 'error'); }
-    });
-}
+
 
 async function dequeue(category, button) {
     await withBusy(button, async () => {
@@ -1864,8 +1871,8 @@ document.addEventListener('click', e => {
         case 'rescan': withBusy(el, () => loadCategories(true)).then(() => toast('已重新盘点本地文件', 'ok')); break;
         case 'cat-gov': governCategory(cat, Number(el.dataset.max), el); break;
         case 'cat-scrape': scrapeCategory(cat); break;
+        case 'sc-add': if ($('#sc-cat').value) scrapeCategory($('#sc-cat').value); break;
         case 'cat-clean': cleanCategory(cat, el); break;
-        case 'cat-lock': toggleLock(cat, el); break;
         case 'cat-dequeue': dequeue(cat, el); break;
         case 'bulk-gov': bulkGovern(el); break;
         case 'bulk-clear': state.selected.clear(); renderCategories(); break;
