@@ -83,8 +83,71 @@ sync_progress = {
     "elapsed": 0.0
 }
 
+from concurrent.futures import ThreadPoolExecutor, wait, FIRST_COMPLETED
+
 governance_queue: List[dict] = []
 current_running_job: Optional[dict] = None
+
+# 治理队列持久化：服务重启后按「正在跑的 + 排队的」原顺序自动恢复（已补好的条目重跑时会被跳过）
+QUEUE_STATE_FILE = os.path.join(DATA_DIR, "governance_queue.json")
+_queue_state_lock = threading.Lock()
+
+
+def _save_queue_state(running: Optional[dict] = None):
+    try:
+        with _queue_state_lock:
+            state = {"running": running, "queue": list(governance_queue), "saved_at": time.time()}
+            tmp = QUEUE_STATE_FILE + ".tmp"
+            with open(tmp, "w", encoding="utf-8") as f:
+                json.dump(state, f, ensure_ascii=False, indent=1)
+            os.replace(tmp, QUEUE_STATE_FILE)
+    except Exception:
+        pass
+
+
+def _load_queue_state() -> List[dict]:
+    try:
+        with open(QUEUE_STATE_FILE, "r", encoding="utf-8") as f:
+            state = json.load(f)
+    except (OSError, ValueError):
+        return []
+    jobs, seen = [], set()
+    for job in ([state.get("running")] if state.get("running") else []) + list(state.get("queue") or []):
+        cat = job.get("category") if isinstance(job, dict) else None
+        if cat and cat not in seen:
+            seen.add(cat)
+            jobs.append(job)
+    return jobs
+
+
+# CD2 抽帧并发：config.cover_threads 路并行（1~MAX_COVER_WORKERS），
+# 但「开始读一个新文件」全局至少间隔流控底线（默认 2s），CD2 向 115 申请下载地址的频率不随并发上升。
+MAX_COVER_WORKERS = 4
+
+
+def _cover_workers(cfg: dict) -> int:
+    try:
+        n = int(cfg.get("cover_threads", 1))
+    except (TypeError, ValueError):
+        n = 1
+    return max(1, min(MAX_COVER_WORKERS, n))
+
+
+class _StartGate:
+    """多线程共用的起步闸门：相邻两次放行至少间隔 interval 秒"""
+
+    def __init__(self, interval: float):
+        self.interval = interval
+        self._lock = threading.Lock()
+        self._next = 0.0
+
+    def wait(self):
+        with self._lock:
+            now = time.monotonic()
+            start = max(now, self._next)
+            self._next = start + self.interval
+        if start > now:
+            time.sleep(start - now)
 
 gov_progress = {
     "is_running": False,
@@ -430,8 +493,9 @@ def _run_category_job(job: dict):
     start_t = time.time()
     
     current_delay = get_dynamic_delay()
-    push_log(f"======== 🚀 启动【{category_name}】CD2 高速无风控治理流水线 (流控: {current_delay}s, 补流信息: {probe_streams}) ========")
     cfg = load_config()
+    cover_workers = _cover_workers(cfg)
+    push_log(f"======== 🚀 启动【{category_name}】CD2 高速无风控治理流水线 (流控: 每 {max(MIN_SAFE_DELAY, current_delay)}s 起读一个文件, 抽帧并发: {cover_workers}, 补流信息: {probe_streams}) ========")
     ai_cfg = cfg.get("ai_governance", {})
     cookie = cfg.get("cookie", "")
     session = create_115_session(cookie) if cookie else None
@@ -518,192 +582,206 @@ def _run_category_job(job: dict):
     
     processed_count = 0
     
-    for folder_path, items in sub_batches.items():
-        if processed_count >= target_limit: break
-        if gov_progress["is_paused_for_captcha"]: break
+    start_gate = _StartGate(max(MIN_SAFE_DELAY, current_delay))
+    cover_pool = ThreadPoolExecutor(max_workers=cover_workers, thread_name_prefix="cover")
+    cover_futures = []
+    try:
+        for folder_path, items in sub_batches.items():
+            if processed_count >= target_limit: break
+            if gov_progress["is_paused_for_captcha"]: break
         
-        sub_need_work = [it for it in items if not it.get("is_sub", False) and ((not it["has_nfo"]) or (extract_covers and not it["has_poster"]) or (probe_streams and not it["has_streamdetails"]))]
-        if not sub_need_work:
-            continue
-            
-        sub_folder_name = os.path.basename(folder_path) or category_name
-        # AI 必须看到从 TreeStrms 根开始的完整目录层级，不能只看到当前末级目录名。
-        # 例如：成人/舞蹈/精舞社/精舞社 可涵 第1期/4K竖版_11.strm
-        output_root = os.path.abspath(cfg.get("default_output", "/Movies/TreeStrms"))
-        folder_rel_path = os.path.relpath(folder_path, output_root)
-        sample_files = [
-            os.path.relpath(x["strm_path"], output_root)
-            for x in items
-        ]
-        
-        # 1. 智能 AI 审批
-        needs_nfo = any(not it["has_nfo"] for it in items)
-        ai_res = None
-        current_ai_cfg = load_config().get("ai_governance", ai_cfg)
-        if needs_nfo and current_ai_cfg.get("enabled") and current_ai_cfg.get("api_key"):
-            ai_res = call_ai_auditor(folder_rel_path, sample_files, current_ai_cfg)
-            if ai_res:
-                gov_progress["ai_batches_done"] += 1
-                push_log(f"🤖 [{sub_folder_name}] AI 审批就绪: 分类={ai_res.get('genres') or ai_res.get('genre')} 制作方={ai_res.get('studio')}")
-
-        # 过滤本目录下真正需要处理的条目
-        active_items = [it for it in items if not it.get("is_sub", False) and ((not it["has_nfo"]) or (extract_covers and not it["has_poster"]) or (probe_streams and not it["has_streamdetails"]))]
-        if not active_items:
-            continue
-
-        # 2. 针对需要写 NFO 的条目，按批次（每批 30 个）让大模型精准提取文件名特异性元数据
-        items_needing_nfo = [it for it in active_items if not it["has_nfo"]]
-        file_ai_details = {}
-        failed_ai_paths = set()
-        ai_ctx = dir_context(ai_res)
-        if items_needing_nfo and current_ai_cfg.get("enabled") and current_ai_cfg.get("api_key"):
-            # 使用较稳定的配置批次；异常配置回退到 50，避免过大请求超时。
-            try:
-                ai_batch_chunk = int(current_ai_cfg.get("batch_size", 50))
-            except (TypeError, ValueError):
-                ai_batch_chunk = 50
-            if ai_batch_chunk <= 0:
-                ai_batch_chunk = 50
-            for i in range(0, len(items_needing_nfo), ai_batch_chunk):
-                batch_slice = items_needing_nfo[i:i + ai_batch_chunk]
-                # 将 相对路径（含各级子目录分类上下文）+ 文件名 一并提供给大模型
-                batch_items_payload = []
-                for x in batch_slice:
-                    rel_to_root = os.path.relpath(x["strm_path"], output_root)
-                    batch_items_payload.append(rel_to_root)
-                names_to_audit = [os.path.relpath(x["strm_path"], output_root) for x in batch_slice]
-                push_log(f"🧠 [{sub_folder_name}] 正在并发请求 AI 深度提炼完整路径 ({i+1}~{min(i+ai_batch_chunk, len(items_needing_nfo))}/{len(items_needing_nfo)})...")
-                chunk_res = call_ai_item_auditor(batch_items_payload, folder_rel_path, current_ai_cfg, failed_paths=failed_ai_paths, ctx=ai_ctx)
-                if chunk_res:
-                    # 兼容返回 key 为 base_name 或者带路径的原始 payload
-                    for k, v in chunk_res.items():
-                        clean_k = k.split(" (路径层级:")[0].strip()
-                        # 新格式返回完整路径；兼容旧模型仍返回带说明后缀的 key。
-                        clean_k = clean_k.strip()
-                        file_ai_details[clean_k] = v
-                        file_ai_details[k] = v
-                resolved_paths = {p for p in names_to_audit if p in file_ai_details}
-                fallback_paths = [p for p in names_to_audit if p not in resolved_paths]
-                if fallback_paths:
-                    fallback_res = call_ai_translation_fallback(fallback_paths, folder_rel_path, current_ai_cfg)
-                    for k, v in fallback_res.items():
-                        file_ai_details[k] = v
-                failed_ai_paths.update(p for p in names_to_audit if p not in file_ai_details)
-
-        # 先顺序极速完成 NFO 补齐与元数据准备
-        work_tasks = []
-        used_titles = existing_titles(_nfo_title(x["nfo_path"]) for x in items if x["has_nfo"])
-        cover_failures = _load_cover_failures()
-        skipped_broken = 0
-        for it in active_items:
-            if processed_count >= target_limit or gov_progress["is_paused_for_captcha"]:
-                break
-            processed_count += 1
-            gov_progress["processed_videos"] = processed_count
-
-            with open(it["strm_path"], "r", encoding="utf-8") as sf:
-                raw_target = sf.read().strip()
-                raw_target_decoded = unquote(raw_target)
-                video_name = os.path.basename(raw_target_decoded)
-
-            # 1. 严格由 AI 大模型提炼生成 NFO（彻底移除死板规则兜底，防元数据污染）
-            if not it["has_nfo"]:
-                # 优先注入大模型针对该单文件的个性化提炼结果
-                item_rel_path = os.path.relpath(it["strm_path"], output_root)
-                item_ai = (
-                    file_ai_details.get(item_rel_path)
-                    or file_ai_details.get(it["base_name"])
-                    or file_ai_details.get(video_name)
-                )
-                if not item_ai or not isinstance(item_ai, dict):
-                    push_log(f"⏭️ [跳过NFO] 【{video_name}】文件级 AI 未成功返回，保持 NFO 缺失，等待补偿")
-                    continue
-
-                clean_title = unique_title(item_ai.get("clean_title") or it["base_name"], it["base_name"], used_titles)
-                meta = assemble_meta(item_ai, ai_ctx, category_of(folder_rel_path), clean_title,
-                                     failed=item_rel_path in failed_ai_paths)
-                write_nfo_file(it["nfo_path"], meta)
-                gov_progress["nfos_generated"] += 1
-                it["has_nfo"] = True
-                studio_tag = f"[{meta.get('studio')}]" if meta.get('studio') else ""
-                genre_tag = f"/{meta.get('genres', [''])[0]}" if meta.get('genres') else ""
-                push_log(f"📝 [生成NFO] 【{video_name}】元数据就绪 {studio_tag}/{genre_tag} (封面:{'已存在' if it['has_poster'] else '待抽取'}, 累计NFO: {gov_progress['nfos_generated']})")
-            elif probe_streams and not has_streamdetails_in_nfo(it["nfo_path"]):
-                push_log(f"📋 [核验NFO] 【{video_name}】发现历史NFO存在但缺少音视频流，已加入深度补流队列！")
-
-            # 2. 判定是否需要进入 CD2 探针 / 抽封面队列
-            needs_poster = extract_covers and not it["has_poster"]
-            needs_probe = probe_streams and not has_streamdetails_in_nfo(it["nfo_path"])
-            if (needs_poster or needs_probe) and _is_known_broken(cover_failures, raw_target):
-                skipped_broken += 1
+            sub_need_work = [it for it in items if not it.get("is_sub", False) and ((not it["has_nfo"]) or (extract_covers and not it["has_poster"]) or (probe_streams and not it["has_streamdetails"]))]
+            if not sub_need_work:
                 continue
-            if needs_poster or needs_probe:
-                reason ="缺封面+缺流信息" if (needs_poster and needs_probe) else ("缺封面" if needs_poster else "有封面但缺流信息")
-                work_tasks.append((raw_target, it["poster_path"], it["thumb_path"], it["nfo_path"], video_name, needs_poster, reason))
+            
+            sub_folder_name = os.path.basename(folder_path) or category_name
+            # AI 必须看到从 TreeStrms 根开始的完整目录层级，不能只看到当前末级目录名。
+            # 例如：成人/舞蹈/精舞社/精舞社 可涵 第1期/4K竖版_11.strm
+            output_root = os.path.abspath(cfg.get("default_output", "/Movies/TreeStrms"))
+            folder_rel_path = os.path.relpath(folder_path, output_root)
+            sample_files = [
+                os.path.relpath(x["strm_path"], output_root)
+                for x in items
+            ]
+        
+            # 1. 智能 AI 审批
+            needs_nfo = any(not it["has_nfo"] for it in items)
+            ai_res = None
+            current_ai_cfg = load_config().get("ai_governance", ai_cfg)
+            if needs_nfo and current_ai_cfg.get("enabled") and current_ai_cfg.get("api_key"):
+                ai_res = call_ai_auditor(folder_rel_path, sample_files, current_ai_cfg)
+                if ai_res:
+                    gov_progress["ai_batches_done"] += 1
+                    push_log(f"🤖 [{sub_folder_name}] AI 审批就绪: 分类={ai_res.get('genres') or ai_res.get('genre')} 制作方={ai_res.get('studio')}")
 
-        if skipped_broken:
-            push_log(f"⏭️ [跳过损坏文件] 专区【{category_name}】{skipped_broken} 个文件近 {COVER_FAILURE_SKIP_DAYS} 天内已确认码流损坏，本轮不再读取（记录见 data/cover_failures.json，删除对应条目可强制重试）")
+            # 过滤本目录下真正需要处理的条目
+            active_items = [it for it in items if not it.get("is_sub", False) and ((not it["has_nfo"]) or (extract_covers and not it["has_poster"]) or (probe_streams and not it["has_streamdetails"]))]
+            if not active_items:
+                continue
 
-        # 3. CD2 本地通道串行 Fast Seek 抽封面 + 顺带探针流信息
-        if work_tasks:
-            def _extract_worker(task):
-                raw_t, p_path, th_path, nfo_p, v_name, do_poster, reason = task
+            # 2. 针对需要写 NFO 的条目，按批次（每批 30 个）让大模型精准提取文件名特异性元数据
+            items_needing_nfo = [it for it in active_items if not it["has_nfo"]]
+            file_ai_details = {}
+            failed_ai_paths = set()
+            ai_ctx = dir_context(ai_res)
+            if items_needing_nfo and current_ai_cfg.get("enabled") and current_ai_cfg.get("api_key"):
+                # 使用较稳定的配置批次；异常配置回退到 50，避免过大请求超时。
                 try:
-                    if do_poster:
-                        diagnostic = {}
-                        cd2_root = cfg.get("cd2_mount_path", "/Movies/CloudDrive/115")
-                        s_prefix = cfg.get("default_prefix", DEFAULT_STREAM_PREFIX)
-                        # 单封面策略：只写 -poster.jpg，不生成 -thumb.jpg
-                        ok = extract_cover_by_cd2(raw_t, p_path, None, nfo_path=nfo_p, diagnostic=diagnostic, cd2_mount_path=cd2_root, stream_prefix=s_prefix)
-                        if ok:
-                            _update_cover_failure(raw_t, None)
-                            with gov_lock:
-                                gov_progress["covers_extracted"] += 1
-                                gov_progress["recent_success_streak"] += 1
-                                note = f"（{diagnostic['note']}）" if diagnostic.get("note") else ""
-                                push_log(f"📸 [补齐封面] 【{v_name}】({reason}) ➔ 成功提取居中黄金封面并注入4K/AAC/大小！{note}(已补封面: {gov_progress['covers_extracted']} 张)")
-                        else:
-                            detail = diagnostic.get("reason", "未知失败")
-                            if diagnostic.get("detail"):
-                                detail += f"：{diagnostic['detail']}"
-                            if diagnostic.get("probe_returncode") is not None:
-                                detail += f"；ffprobe返回码={diagnostic['probe_returncode']}"
-                            if diagnostic.get("probe_stderr"):
-                                detail += f"；stderr={diagnostic['probe_stderr']}"
-                            detail += f"；STRM目标={raw_t}；实际物理探测路径={diagnostic.get('mapped_path', '未转换')}"
-                            if diagnostic.get("permanent"):
-                                _update_cover_failure(raw_t, {"name": v_name, "reason": diagnostic.get("reason", ""), "ts": time.time()})
-                                detail += f"；已记入损坏清单，{COVER_FAILURE_SKIP_DAYS} 天内不再重试"
-                            push_log(f"⚠️ [补齐封面失败] 【{v_name}】({reason}) ➔ {detail[:2200]}")
-                    else:
-                        # 封面已有，仅需深度探针补充音视频流信息与大小
-                        cd2_root = cfg.get("cd2_mount_path", "/Movies/CloudDrive/115")
-                        s_prefix = cfg.get("default_prefix", DEFAULT_STREAM_PREFIX)
-                        p_diag = {}
-                        host_target = resolve_cd2_path(map_to_cd2_path(raw_t, cd2_root, s_prefix), p_diag)
-                        if not host_target:
-                            push_log(f"⚠️ [补流失败] 【{v_name}】➔ {p_diag.get('reason')}：{p_diag.get('detail', '')}；实际物理探测路径={p_diag.get('mapped_path')}")
-                            return
-                        m_info = probe_media_info(host_target, timeout_sec=35)
-                        if update_nfo_with_streamdetails(nfo_p, m_info):
-                            with gov_lock:
-                                gov_progress["recent_success_streak"] += 1
-                                v_str = f"{m_info.get('video', {}).get('width')}x{m_info.get('video', {}).get('height')}"
-                                a_str = f"{m_info.get('audio', {}).get('codec', 'audio')} {m_info.get('audio', {}).get('channels', 2)}ch"
-                                size_mb = round(m_info.get('filesize', 0) / (1024 * 1024), 1)
-                                push_log(f"🔍 [深度补流] 【{v_name}】➔ 成功补全流信息与大小: {v_str}, {a_str}, 大小:{size_mb}MB, 时长:{round(m_info.get('duration', 0))}s")
-                        else:
-                            push_log(f"⚠️ [探针重试中] 【{v_name}】CD2响应延迟或超时，保留原NFO绝不污染，留待后续复读")
-                except Exception as exc:
-                    push_log(f"⚠️ [治理条目异常] 【{v_name}】({reason}) ➔ {type(exc).__name__}: {str(exc)[:500]}")
-                finally:
-                    # CD2/FUSE 严格串行慢牛，避免并发 Range 请求触发 115 风控。
-                    time.sleep(max(MIN_SAFE_DELAY, current_delay))
+                    ai_batch_chunk = int(current_ai_cfg.get("batch_size", 50))
+                except (TypeError, ValueError):
+                    ai_batch_chunk = 50
+                if ai_batch_chunk <= 0:
+                    ai_batch_chunk = 50
+                for i in range(0, len(items_needing_nfo), ai_batch_chunk):
+                    batch_slice = items_needing_nfo[i:i + ai_batch_chunk]
+                    # 将 相对路径（含各级子目录分类上下文）+ 文件名 一并提供给大模型
+                    batch_items_payload = []
+                    for x in batch_slice:
+                        rel_to_root = os.path.relpath(x["strm_path"], output_root)
+                        batch_items_payload.append(rel_to_root)
+                    names_to_audit = [os.path.relpath(x["strm_path"], output_root) for x in batch_slice]
+                    push_log(f"🧠 [{sub_folder_name}] 正在并发请求 AI 深度提炼完整路径 ({i+1}~{min(i+ai_batch_chunk, len(items_needing_nfo))}/{len(items_needing_nfo)})...")
+                    chunk_res = call_ai_item_auditor(batch_items_payload, folder_rel_path, current_ai_cfg, failed_paths=failed_ai_paths, ctx=ai_ctx)
+                    if chunk_res:
+                        # 兼容返回 key 为 base_name 或者带路径的原始 payload
+                        for k, v in chunk_res.items():
+                            clean_k = k.split(" (路径层级:")[0].strip()
+                            # 新格式返回完整路径；兼容旧模型仍返回带说明后缀的 key。
+                            clean_k = clean_k.strip()
+                            file_ai_details[clean_k] = v
+                            file_ai_details[k] = v
+                    resolved_paths = {p for p in names_to_audit if p in file_ai_details}
+                    fallback_paths = [p for p in names_to_audit if p not in resolved_paths]
+                    if fallback_paths:
+                        fallback_res = call_ai_translation_fallback(fallback_paths, folder_rel_path, current_ai_cfg)
+                        for k, v in fallback_res.items():
+                            file_ai_details[k] = v
+                    failed_ai_paths.update(p for p in names_to_audit if p not in file_ai_details)
 
-            # 115 流控红线：CD2 挂载点严格串行访问，config 中的 cover_threads 不参与此处（仅保留字段兼容旧配置）。
-            for task in work_tasks:
-                _extract_worker(task)
+            # 先顺序极速完成 NFO 补齐与元数据准备
+            work_tasks = []
+            used_titles = existing_titles(_nfo_title(x["nfo_path"]) for x in items if x["has_nfo"])
+            cover_failures = _load_cover_failures()
+            skipped_broken = 0
+            for it in active_items:
+                if processed_count >= target_limit or gov_progress["is_paused_for_captcha"]:
+                    break
+                processed_count += 1
+                gov_progress["processed_videos"] = processed_count
+
+                with open(it["strm_path"], "r", encoding="utf-8") as sf:
+                    raw_target = sf.read().strip()
+                    raw_target_decoded = unquote(raw_target)
+                    video_name = os.path.basename(raw_target_decoded)
+
+                # 1. 严格由 AI 大模型提炼生成 NFO（彻底移除死板规则兜底，防元数据污染）
+                if not it["has_nfo"]:
+                    # 优先注入大模型针对该单文件的个性化提炼结果
+                    item_rel_path = os.path.relpath(it["strm_path"], output_root)
+                    item_ai = (
+                        file_ai_details.get(item_rel_path)
+                        or file_ai_details.get(it["base_name"])
+                        or file_ai_details.get(video_name)
+                    )
+                    if not item_ai or not isinstance(item_ai, dict):
+                        push_log(f"⏭️ [跳过NFO] 【{video_name}】文件级 AI 未成功返回，保持 NFO 缺失，等待补偿")
+                        continue
+
+                    clean_title = unique_title(item_ai.get("clean_title") or it["base_name"], it["base_name"], used_titles)
+                    meta = assemble_meta(item_ai, ai_ctx, category_of(folder_rel_path), clean_title,
+                                         failed=item_rel_path in failed_ai_paths)
+                    write_nfo_file(it["nfo_path"], meta)
+                    gov_progress["nfos_generated"] += 1
+                    it["has_nfo"] = True
+                    studio_tag = f"[{meta.get('studio')}]" if meta.get('studio') else ""
+                    genre_tag = f"/{meta.get('genres', [''])[0]}" if meta.get('genres') else ""
+                    push_log(f"📝 [生成NFO] 【{video_name}】元数据就绪 {studio_tag}/{genre_tag} (封面:{'已存在' if it['has_poster'] else '待抽取'}, 累计NFO: {gov_progress['nfos_generated']})")
+                elif probe_streams and not has_streamdetails_in_nfo(it["nfo_path"]):
+                    push_log(f"📋 [核验NFO] 【{video_name}】发现历史NFO存在但缺少音视频流，已加入深度补流队列！")
+
+                # 2. 判定是否需要进入 CD2 探针 / 抽封面队列
+                needs_poster = extract_covers and not it["has_poster"]
+                needs_probe = probe_streams and not has_streamdetails_in_nfo(it["nfo_path"])
+                if (needs_poster or needs_probe) and _is_known_broken(cover_failures, raw_target):
+                    skipped_broken += 1
+                    continue
+                if needs_poster or needs_probe:
+                    reason ="缺封面+缺流信息" if (needs_poster and needs_probe) else ("缺封面" if needs_poster else "有封面但缺流信息")
+                    work_tasks.append((raw_target, it["poster_path"], it["thumb_path"], it["nfo_path"], video_name, needs_poster, reason))
+
+            if skipped_broken:
+                push_log(f"⏭️ [跳过损坏文件] 专区【{category_name}】{skipped_broken} 个文件近 {COVER_FAILURE_SKIP_DAYS} 天内已确认码流损坏，本轮不再读取（记录见 data/cover_failures.json，删除对应条目可强制重试）")
+
+            # 3. CD2 本地通道多路并发 Fast Seek 抽封面 + 顺带探针流信息
+            if work_tasks:
+                def _extract_worker(task):
+                    raw_t, p_path, th_path, nfo_p, v_name, do_poster, reason = task
+                    if gov_progress["is_paused_for_captcha"]:
+                        return
+                    # 起读新文件全局限速（多路并发共用），读取 / 解码本身并行
+                    start_gate.wait()
+                    try:
+                        if do_poster:
+                            diagnostic = {}
+                            cd2_root = cfg.get("cd2_mount_path", "/Movies/CloudDrive/115")
+                            s_prefix = cfg.get("default_prefix", DEFAULT_STREAM_PREFIX)
+                            # 单封面策略：只写 -poster.jpg，不生成 -thumb.jpg
+                            ok = extract_cover_by_cd2(raw_t, p_path, None, nfo_path=nfo_p, diagnostic=diagnostic, cd2_mount_path=cd2_root, stream_prefix=s_prefix)
+                            if ok:
+                                _update_cover_failure(raw_t, None)
+                                with gov_lock:
+                                    gov_progress["covers_extracted"] += 1
+                                    gov_progress["recent_success_streak"] += 1
+                                    note = f"（{diagnostic['note']}）" if diagnostic.get("note") else ""
+                                    push_log(f"📸 [补齐封面] 【{v_name}】({reason}) ➔ 成功提取居中黄金封面并注入4K/AAC/大小！{note}(已补封面: {gov_progress['covers_extracted']} 张)")
+                            else:
+                                detail = diagnostic.get("reason", "未知失败")
+                                if diagnostic.get("detail"):
+                                    detail += f"：{diagnostic['detail']}"
+                                if diagnostic.get("probe_returncode") is not None:
+                                    detail += f"；ffprobe返回码={diagnostic['probe_returncode']}"
+                                if diagnostic.get("probe_stderr"):
+                                    detail += f"；stderr={diagnostic['probe_stderr']}"
+                                detail += f"；STRM目标={raw_t}；实际物理探测路径={diagnostic.get('mapped_path', '未转换')}"
+                                if diagnostic.get("permanent"):
+                                    _update_cover_failure(raw_t, {"name": v_name, "reason": diagnostic.get("reason", ""), "ts": time.time()})
+                                    detail += f"；已记入损坏清单，{COVER_FAILURE_SKIP_DAYS} 天内不再重试"
+                                push_log(f"⚠️ [补齐封面失败] 【{v_name}】({reason}) ➔ {detail[:2200]}")
+                        else:
+                            # 封面已有，仅需深度探针补充音视频流信息与大小
+                            cd2_root = cfg.get("cd2_mount_path", "/Movies/CloudDrive/115")
+                            s_prefix = cfg.get("default_prefix", DEFAULT_STREAM_PREFIX)
+                            p_diag = {}
+                            host_target = resolve_cd2_path(map_to_cd2_path(raw_t, cd2_root, s_prefix), p_diag)
+                            if not host_target:
+                                push_log(f"⚠️ [补流失败] 【{v_name}】➔ {p_diag.get('reason')}：{p_diag.get('detail', '')}；实际物理探测路径={p_diag.get('mapped_path')}")
+                                return
+                            m_info = probe_media_info(host_target, timeout_sec=35)
+                            if update_nfo_with_streamdetails(nfo_p, m_info):
+                                with gov_lock:
+                                    gov_progress["recent_success_streak"] += 1
+                                    v_str = f"{m_info.get('video', {}).get('width')}x{m_info.get('video', {}).get('height')}"
+                                    a_str = f"{m_info.get('audio', {}).get('codec', 'audio')} {m_info.get('audio', {}).get('channels', 2)}ch"
+                                    size_mb = round(m_info.get('filesize', 0) / (1024 * 1024), 1)
+                                    push_log(f"🔍 [深度补流] 【{v_name}】➔ 成功补全流信息与大小: {v_str}, {a_str}, 大小:{size_mb}MB, 时长:{round(m_info.get('duration', 0))}s")
+                            else:
+                                push_log(f"⚠️ [探针重试中] 【{v_name}】CD2响应延迟或超时，保留原NFO绝不污染，留待后续复读")
+                    except Exception as exc:
+                        push_log(f"⚠️ [治理条目异常] 【{v_name}】({reason}) ➔ {type(exc).__name__}: {str(exc)[:500]}")
+
+                # 115 流控红线：起读新文件全局按 start_gate 间隔；cover_threads 路并行读取 / 解码
+                for task in work_tasks:
+                    cover_futures.append(cover_pool.submit(_extract_worker, task))
+                # 积压过多时先等一等，避免 AI/NFO 阶段远远跑在抽帧前面
+                cover_futures = [f for f in cover_futures if not f.done()]
+                while len(cover_futures) > cover_workers * 8:
+                    wait(cover_futures, return_when=FIRST_COMPLETED)
+                    cover_futures = [f for f in cover_futures if not f.done()]
                     
+    finally:
+        # 等已提交的抽帧全部结束再收尾，完成日志与缓存刷新反映真实结果
+        cover_pool.shutdown(wait=True)
+
     gov_progress["elapsed"] = round(time.time() - start_t, 2)
     done_msg = f"🎉 专区【{category_name}】CD2 无风控治理圆满完成！共补齐 NFO: {gov_progress['nfos_generated']} 个，补齐封面: {gov_progress['covers_extracted']} 张！耗时: {gov_progress['elapsed']}秒"
     push_log(done_msg)
@@ -751,7 +829,27 @@ def refresh_emby_after_job(category_name: str):
     except Exception:
         pass
 
+def _restore_queue():
+    restored = _load_queue_state()
+    if not restored:
+        return
+    with gov_lock:
+        known = {q.get("category") for q in governance_queue}
+        governance_queue[:0] = [j for j in restored if j.get("category") not in known]
+        gov_progress["queue_length"] = len(governance_queue)
+    push_log(f"♻️ 已恢复重启前的专区治理队列 {len(restored)} 个：{'、'.join(j.get('category', '') for j in restored)}")
+
+
 def queue_worker_loop():
+    # 线程在模块导入中途就启动：等 is_category_locked 等后续定义就绪再恢复队列，避免取出任务后 NameError 丢任务
+    for _ in range(300):
+        if "is_category_locked" in globals():
+            break
+        time.sleep(0.1)
+    try:
+        _restore_queue()
+    except Exception as e:
+        push_log(f"⚠️ 恢复治理队列失败: {str(e)[:80]}")
     while True:
         try:
             if governance_queue and not current_running_job and not gov_progress["is_paused_for_captcha"]:
@@ -761,8 +859,11 @@ def queue_worker_loop():
                 # 加锁专区与免打扰专区（如：有声小说内嵌ID3标签）绝不触碰；排队后才加锁的也在这里拦下
                 if is_category_locked(next_job.get("category", "")):
                     push_log(f"🛡️ 专区【{next_job.get('category')}】不参与专区治理，自动跳过！")
+                    _save_queue_state()
                     continue
+                _save_queue_state(running=next_job)
                 process_single_category_job(next_job)
+                _save_queue_state()
             else:
                 if not current_running_job and not gov_progress["is_paused_for_captcha"]:
                     gov_progress["is_running"] = False
@@ -1339,7 +1440,8 @@ def trigger_category_governance(category: str, extract_covers: bool = True, prob
             "max_items": max_items
         })
         gov_progress["queue_length"] = len(governance_queue)
-        
+    _save_queue_state(running=current_running_job)
+
     if not current_running_job:
         push_log(f"📥 专区【{category}】已提交，立即启动 CD2 治理执行！")
         return {"status": "started", "message": f"专区【{category}】立即启动 CD2 治理执行！"}
@@ -1356,6 +1458,7 @@ def remove_category_from_queue(category: str):
         governance_queue = [q for q in governance_queue if q.get("category") != category]
         gov_progress["queue_length"] = len(governance_queue)
         if len(governance_queue) < original_len:
+            _save_queue_state(running=current_running_job)
             push_log(f"🗑️ 已成功从排队序列中移除专区【{category}】")
             return {"status": "success", "message": f"已成功从排队序列中移除【{category}】！"}
         return {"status": "not_found", "message": f"专区【{category}】不在排队序列中"}
