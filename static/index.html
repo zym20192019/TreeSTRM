@@ -1281,16 +1281,18 @@ function renderCategories() {
                 status = '<span class="tag tag-ok">已加锁</span>';
                 actions = `
                     <button class="btn btn-sm" data-action="cat-scrape" data-cat="${name}" title="从官方站点与 ThePornDB 刮削海报和 NFO">官方刮削</button>
-                    <button class="btn btn-sm" data-action="cat-lock" data-cat="${name}" title="解锁后可进行 AI 治理与抽帧">解锁</button>`;
+                    <button class="btn btn-sm" data-action="cat-lock" data-cat="${name}" title="解锁后可进行 AI 治理、抽帧与清理失效">解锁</button>`;
             } else {
                 status = isTodo(c) ? '<span class="tag">待补齐</span>' : '<span class="tag tag-ok">已完整</span>';
                 actions = `
                     <button class="btn btn-sm btn-primary" data-action="cat-gov" data-cat="${name}" data-max="0" title="补齐全部缺失的 NFO 与封面">查漏补缺</button>
                     <button class="btn btn-sm" data-action="cat-gov" data-cat="${name}" data-max="50" title="只处理前 50 部，用于试跑">试跑 50</button>
                     <button class="btn btn-sm" data-action="cat-scrape" data-cat="${name}" title="从官方站点与 ThePornDB 刮削海报和 NFO">官方刮削</button>
-                    <button class="btn btn-sm" data-action="cat-lock" data-cat="${name}" title="加锁后不再参与 AI 治理与抽帧，保护已有的官方元数据">加锁</button>`;
+                    <button class="btn btn-sm" data-action="cat-lock" data-cat="${name}" title="加锁后不再参与 AI 治理、抽帧、清理失效与 NFO 重写，保护已有的官方元数据（STRM 同步照常）">加锁</button>`;
             }
-            actions += `<button class="btn btn-sm btn-ghost btn-danger" data-action="cat-clean" data-cat="${name}" title="删除没有对应 STRM 的孤立 NFO 与图片">清理失效</button>`;
+            if (!c.is_scraped) {
+                actions += `<button class="btn btn-sm btn-ghost btn-danger" data-action="cat-clean" data-cat="${name}" title="删除没有对应 STRM 的孤立 NFO 与图片">清理失效</button>`;
+            }
             const selectable = isSelectable(c);
             return `<tr>
                 <td>${selectable ? `<input type="checkbox" class="check" data-select="${name}" ${state.selected.has(c.name) ? 'checked' : ''}>` : ''}</td>
@@ -1328,7 +1330,7 @@ async function governCategory(category, maxItems, button) {
     await withBusy(button, async () => {
         try {
             const res = await enqueueGovernance(category, maxItems);
-            toast(res.message, res.status === 'already_queued' || res.status === 'running' ? 'warn' : 'ok');
+            toast(res.message, ['already_queued', 'running', 'locked'].includes(res.status) ? 'warn' : 'ok');
             await Promise.all([pollStatus(), loadCategories()]);
         } catch (e) { toast(`提交失败：${e.message}`, 'error'); }
     });
@@ -1696,6 +1698,7 @@ async function cleanCategory(category, button) {
     await withBusy(button, async () => {
         try {
             const res = await api('/api/categories/clean_orphan', { method: 'POST', query: { category } });
+            if (res.status === 'locked') { toast(res.message, 'warn', 6000); return; }
             const r = res.result || {};
             toast(r.total ? `已删除 ${r.total} 个孤立文件（NFO ${r.deleted_nfo}，海报 ${r.deleted_posters}，缩略图 ${r.deleted_thumbs}，fanart ${r.deleted_fanarts || 0}）` : '没有需要清理的孤立文件', 'ok', 6000);
             loadCategories();

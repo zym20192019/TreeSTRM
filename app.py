@@ -758,9 +758,9 @@ def queue_worker_loop():
                 with gov_lock:
                     next_job = governance_queue.pop(0)
                     gov_progress["queue_length"] = len(governance_queue)
-                # 永久免打扰专区拦截（如：有声小说内嵌ID3标签绝不触碰）
-                if next_job.get("category") in ["有声小说"]:
-                    push_log(f"🛡️ 检测到专区【{next_job.get('category')}】属于免打扰专区，自动跳过治理！")
+                # 加锁专区与免打扰专区（如：有声小说内嵌ID3标签）绝不触碰；排队后才加锁的也在这里拦下
+                if is_category_locked(next_job.get("category", "")):
+                    push_log(f"🛡️ 专区【{next_job.get('category')}】已加锁/免打扰，自动跳过治理！")
                     continue
                 process_single_category_job(next_job)
             else:
@@ -778,6 +778,17 @@ threading.Thread(target=queue_worker_loop, daemon=True).start()
 # ----------------- 单独清理文件夹内失效元数据核心 -----------------
 
 from engine.cleaner import clean_orphan_metadata_for_category
+
+# 永久免打扰专区（如有声小说内嵌 ID3 标签），无论是否加锁都不治理
+NO_TOUCH_CATEGORIES = {"有声小说"}
+
+
+def is_category_locked(category: str) -> bool:
+    """加锁专区 = 有官方刮削或自有元数据（番号/FC2/欧美/AI短剧…）：不做 AI 治理、抽帧、孤立清理和 NFO 重写。
+    STRM 同步不受影响，仍按云端 1:1 生成。"""
+    if category in NO_TOUCH_CATEGORIES:
+        return True
+    return category in set(load_config().get("protected_categories", DEFAULT_PROTECTED_CATEGORIES))
 
 
 # ----------------- FastAPI Web 服务 -----------------
@@ -1310,11 +1321,16 @@ def toggle_category_lock(category: str):
 
 @app.post("/api/categories/clean_orphan")
 def trigger_clean_orphan(category: str):
+    if is_category_locked(category):
+        # 刮削/剧集类专区的 NFO、海报常与 STRM 不同名（tvshow.nfo、番号-C.strm 等），按同名判孤立会误删
+        return {"status": "locked", "message": f"专区【{category}】已加锁，不做孤立元数据清理；确需清理请先解锁", "result": {}}
     res = clean_orphan_metadata_for_category(category)
     return {"status": "ok", "result": res}
 
 @app.post("/api/categories/governance")
 def trigger_category_governance(category: str, extract_covers: bool = True, probe_streams: bool = False, max_items: int = 0):
+    if is_category_locked(category):
+        return {"status": "locked", "message": f"专区【{category}】已加锁（官方刮削/自有元数据），不做 AI 治理与抽帧；确需治理请先解锁"}
     if current_running_job and current_running_job.get("category") == category:
         return {"status": "running", "message": f"专区【{category}】当前正在查漏补缺推进中！"}
         
@@ -1540,6 +1556,10 @@ def trigger_ai_regen(category: str = "", folder: str = "", limit: int = 0, worke
             cats = [c.strip() for c in category.split(",") if c.strip()]
         else:
             cats = sorted(d for d in os.listdir(root) if os.path.isdir(os.path.join(root, d)) and d not in REGEN_EXCLUDE)
+        locked = [c for c in cats if is_category_locked(c)]
+        cats = [c for c in cats if not is_category_locked(c)]
+        if not cats:
+            return {"status": "locked", "message": f"专区 {'、'.join(locked)} 已加锁，不做 NFO 重写"}
         ai_regen_progress.update({"is_running": True, "cancelling": False, "category": "", "categories": cats, "folders_total": 0,
                                   "folders_done": 0, "nfos_total": 0, "ai_items": 0, "done": 0, "failed": 0, "skipped_dirs": 0})
     threading.Thread(target=_run_ai_regen, args=(cats, folder_abs, max(0, int(limit or 0)), max(1, min(int(workers or 12), 24)), model.strip()),
