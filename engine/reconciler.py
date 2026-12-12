@@ -16,7 +16,7 @@ import tarfile
 import time
 import urllib.parse
 from typing import Callable, List, Optional, Tuple, Dict, Set
-from core.config import COMPREHENSIVE_VIDEO_EXTS, COMPREHENSIVE_SUBTITLE_EXTS
+from core.config import COMPREHENSIVE_VIDEO_EXTS, COMPREHENSIVE_SUBTITLE_EXTS, COMPREHENSIVE_AUDIO_EXTS
 from core.events import push_log
 
 # 过期 STRM 清理熔断：单次待删数量 >= MIN_COUNT 且占本地比例 > MAX_RATIO 时拒绝清理
@@ -53,8 +53,13 @@ def _tree_line_level(line: str) -> int:
     return m.group(0).count("|") if m else value.count("|")
 
 
-def parse_tree_1to1(content: str, target_dir_name: str = "成人", include_subs: bool = True) -> Tuple[List[str], List[str], Dict[str, int]]:
-    """流式合并软换行并解析目录树结构"""
+def parse_tree_1to1(content: str, target_dir_name: str = "成人", include_subs: bool = True,
+                    audio_categories: Optional[Set[str]] = None) -> Tuple[List[str], List[str], Dict[str, int]]:
+    """流式合并软换行并解析目录树结构。
+
+    audio_categories：这些专区（规则目录下第一层）里的音频文件也生成 STRM（有声书）。
+    """
+    audio_categories = set(audio_categories or ())
     push_log("正在解析目录树并构建 1:1 资产拓扑...")
     clean_lines = []
     wrapped_names: List[str] = []
@@ -118,7 +123,8 @@ def parse_tree_1to1(content: str, target_dir_name: str = "成人", include_subs:
         _, ext = os.path.splitext(clean_name.lower())
         rel_path = "/".join(parts)
 
-        if ext in COMPREHENSIVE_VIDEO_EXTS and not clean_name.endswith('.txt'):
+        is_audio = ext in COMPREHENSIVE_AUDIO_EXTS and len(parts) > 2 and parts[1] in audio_categories
+        if (ext in COMPREHENSIVE_VIDEO_EXTS or is_audio) and not clean_name.endswith('.txt'):
             matched_videos.append(rel_path)
             ext_stats[ext] = ext_stats.get(ext, 0) + 1
         elif include_subs and ext in COMPREHENSIVE_SUBTITLE_EXTS:

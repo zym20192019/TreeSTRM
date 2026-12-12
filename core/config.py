@@ -37,6 +37,12 @@ COMPREHENSIVE_VIDEO_EXTS = {
     '.264', '.265', '.hevc', '.mpg', '.mpeg', '.f4v'
 }
 
+# 有声书音频：只在 audio_categories 列出的专区里生成 STRM（其它专区的 mp3 多是配乐/素材，不进视频库）
+COMPREHENSIVE_AUDIO_EXTS = {
+    '.mp3', '.m4a', '.m4b', '.aac', '.flac', '.wav', '.ogg', '.oga', '.opus', '.wma', '.ape'
+}
+DEFAULT_AUDIO_CATEGORIES = ["有声小说"]
+
 COMPREHENSIVE_SUBTITLE_EXTS = {
     '.srt', '.ass', '.ssa', '.vtt', '.sub', '.sup', '.idx', '.smi'
 }
@@ -106,6 +112,7 @@ def _apply_runtime_defaults(cfg: Dict[str, Any]) -> Dict[str, Any]:
     if "governance_excluded" not in cfg:
         # 旧配置：沿用以前的加锁列表（加锁已取消，加锁专区一律视为不治理）
         cfg["governance_excluded"] = list(dict.fromkeys(list(cfg["protected_categories"]) + DEFAULT_GOVERNANCE_EXCLUDED))
+    cfg.setdefault("audio_categories", list(DEFAULT_AUDIO_CATEGORIES))
     cfg.setdefault("ai_governance", default_ai_governance())
     cfg.setdefault("cover_threads", 3)
     cfg.setdefault("cd2_mount_path", DEFAULT_CD2_MOUNT_PATH)

@@ -990,7 +990,8 @@ def _run_sync_rules(rule_ids: Optional[List[str]]):
         
         try:
             tree_text = export_115_tree(cookie, cid=cid, layer_limit=layer_limit)
-            videos, subs, ext_stats = parse_tree_1to1(tree_text, target_dir_name=r_name, include_subs=sync_subs)
+            videos, subs, ext_stats = parse_tree_1to1(tree_text, target_dir_name=r_name, include_subs=sync_subs,
+                                                         audio_categories=set(cfg.get("audio_categories") or []))
             vc, vs, vd = sync_strms_pure_1to1(
                 videos, subs, out_dir, prefix,
                 auto_cleanup=auto_clean,

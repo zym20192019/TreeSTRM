@@ -30,3 +30,15 @@ def test_parse_tree_keeps_whitespace_and_pipes():
     tree = "\ufeff|——根目录\n| |-成人\n| | |-咕姆 \n| | | |-1.mp4\n| | |-a|b.mp4\n| | |--x.mp4\n"
     videos, _, _ = parse_tree_1to1(tree, target_dir_name="成人")
     assert sorted(videos) == sorted(["成人/咕姆 /1.mp4", "成人/a|b.mp4", "成人/-x.mp4"])
+
+
+def test_parse_tree_audio_only_in_audio_categories():
+    tree = ("﻿|——根目录\n| |-成人\n| | |-有声小说\n| | | |-书A\n| | | | |-01 开篇.mp3\n| | | | |-02 下回.m4a\n"
+            "| | | |-散篇.mp3\n| | |-舞蹈\n| | | |-配乐.mp3\n| | | |-舞.mp4\n| | |-根音频.mp3\n")
+    videos, _, stats = parse_tree_1to1(tree, target_dir_name="成人", audio_categories={"有声小说"})
+    assert sorted(videos) == sorted(["成人/有声小说/书A/01 开篇.mp3", "成人/有声小说/书A/02 下回.m4a",
+                                     "成人/有声小说/散篇.mp3", "成人/舞蹈/舞.mp4"])
+    assert stats[".mp3"] == 2 and stats[".m4a"] == 1
+    # 不传 audio_categories 时行为不变：只要视频
+    videos, _, _ = parse_tree_1to1(tree, target_dir_name="成人")
+    assert videos == ["成人/舞蹈/舞.mp4"]
