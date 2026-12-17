@@ -684,18 +684,18 @@ def _run_category_job(job: dict):
                         or file_ai_details.get(video_name)
                     )
                     if not item_ai or not isinstance(item_ai, dict):
-                        push_log(f"⏭️ [跳过NFO] 【{video_name}】文件级 AI 未成功返回，保持 NFO 缺失，等待补偿")
-                        continue
-
-                    clean_title = unique_title(item_ai.get("clean_title") or it["base_name"], it["base_name"], used_titles)
-                    meta = assemble_meta(item_ai, ai_ctx, category_of(folder_rel_path), clean_title,
-                                         failed=item_rel_path in failed_ai_paths)
-                    write_nfo_file(it["nfo_path"], meta)
-                    gov_progress["nfos_generated"] += 1
-                    it["has_nfo"] = True
-                    studio_tag = f"[{meta.get('studio')}]" if meta.get('studio') else ""
-                    genre_tag = f"/{meta.get('genres', [''])[0]}" if meta.get('genres') else ""
-                    push_log(f"📝 [生成NFO] 【{video_name}】元数据就绪 {studio_tag}/{genre_tag} (封面:{'已存在' if it['has_poster'] else '待抽取'}, 累计NFO: {gov_progress['nfos_generated']})")
+                        # AI 失败只跳过 NFO（等补偿），封面照常进抽帧队列：封面不依赖 AI
+                        push_log(f"⏭️ [跳过NFO] 【{video_name}】文件级 AI 未成功返回，保持 NFO 缺失，等待补偿（封面照常抽取）")
+                    else:
+                        clean_title = unique_title(item_ai.get("clean_title") or it["base_name"], it["base_name"], used_titles)
+                        meta = assemble_meta(item_ai, ai_ctx, category_of(folder_rel_path), clean_title,
+                                             failed=item_rel_path in failed_ai_paths)
+                        write_nfo_file(it["nfo_path"], meta)
+                        gov_progress["nfos_generated"] += 1
+                        it["has_nfo"] = True
+                        studio_tag = f"[{meta.get('studio')}]" if meta.get('studio') else ""
+                        genre_tag = f"/{meta.get('genres', [''])[0]}" if meta.get('genres') else ""
+                        push_log(f"📝 [生成NFO] 【{video_name}】元数据就绪 {studio_tag}/{genre_tag} (封面:{'已存在' if it['has_poster'] else '待抽取'}, 累计NFO: {gov_progress['nfos_generated']})")
                 elif probe_streams and not has_streamdetails_in_nfo(it["nfo_path"]):
                     push_log(f"📋 [核验NFO] 【{video_name}】发现历史NFO存在但缺少音视频流，已加入深度补流队列！")
 
