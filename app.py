@@ -707,7 +707,9 @@ def _run_category_job(job: dict):
                     continue
                 if needs_poster or needs_probe:
                     reason ="缺封面+缺流信息" if (needs_poster and needs_probe) else ("缺封面" if needs_poster else "有封面但缺流信息")
-                    work_tasks.append((raw_target, it["poster_path"], it["thumb_path"], it["nfo_path"], video_name, needs_poster, reason))
+                    # AI 没写出 NFO 时不让抽帧去建空壳 NFO：空壳会被当成「已有 NFO」，以后的治理就再也不会补 AI 简介
+                    nfo_for_probe = it["nfo_path"] if it["has_nfo"] else None
+                    work_tasks.append((raw_target, it["poster_path"], it["thumb_path"], nfo_for_probe, video_name, needs_poster, reason))
 
             if skipped_broken:
                 push_log(f"⏭️ [跳过损坏文件] 专区【{category_name}】{skipped_broken} 个文件近 {COVER_FAILURE_SKIP_DAYS} 天内已确认码流损坏，本轮不再读取（记录见 data/cover_failures.json，删除对应条目可强制重试）")
