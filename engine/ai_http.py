@@ -8,12 +8,16 @@ NFO 重写会连跳一串目录（11-23 01:38 断 2 秒丢了 6 个目录）。�
 """
 
 import time
+import uuid
 from typing import Callable, Optional
 
 import requests
 
 BACKEND_MAX_WAIT = 180  # 秒
 BACKEND_POLL = 5  # 秒
+# 网关上游 OpenCode Go 强制要求会话头，缺了直接 400 MissingSessionID；网关原样透传，每个进程用一个固定值
+SESSION_HEADER = "x-opencode-session"
+SESSION_ID = str(uuid.uuid4())
 
 
 def post_with_backend_wait(url: str, *, headers: dict, json: dict, timeout, max_wait: float = BACKEND_MAX_WAIT,
@@ -21,6 +25,7 @@ def post_with_backend_wait(url: str, *, headers: dict, json: dict, timeout, max_
                            session_post: Callable = requests.post, sleep: Callable[[float], None] = time.sleep,
                            clock: Callable[[], float] = time.monotonic) -> requests.Response:
     """requests.post；ConnectionError（含 ConnectTimeout、请求中途断开）时每 poll 秒重试，最多等 max_wait 秒。"""
+    headers = {SESSION_HEADER: SESSION_ID, **headers}
     deadline = clock() + max_wait
     warned = False
     while True:

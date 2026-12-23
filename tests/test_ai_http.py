@@ -4,7 +4,7 @@ import sys
 import requests
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
-from engine.ai_http import post_with_backend_wait
+from engine.ai_http import SESSION_HEADER, SESSION_ID, post_with_backend_wait
 
 
 class _Clock:
@@ -68,3 +68,16 @@ def test_connect_timeout_is_retried():
     assert post_with_backend_wait("http://x/v1", headers={}, json={}, timeout=1, max_wait=60, poll=5,
                                   session_post=post, sleep=clock.sleep, clock=clock) == "ok"
     assert calls["n"] == 3
+
+
+def test_sends_stable_session_header_and_keeps_caller_headers():
+    seen = []
+
+    def post(url, headers, json, timeout):
+        seen.append(headers)
+        return "ok"
+    mine = {"Authorization": "Bearer x"}
+    for _ in range(2):
+        post_with_backend_wait("http://x/v1/chat/completions", headers=mine, json={}, timeout=1, session_post=post)
+    assert seen[0] == seen[1] == {SESSION_HEADER: SESSION_ID, "Authorization": "Bearer x"} and SESSION_ID
+    assert mine == {"Authorization": "Bearer x"}
