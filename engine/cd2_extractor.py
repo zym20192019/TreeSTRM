@@ -17,7 +17,7 @@ import shutil
 import subprocess
 import urllib.parse
 import unicodedata
-from typing import Optional, Dict, Tuple
+from typing import Dict, List, Optional, Tuple
 from xml.etree import ElementTree as ET
 
 
@@ -386,6 +386,11 @@ CORRUPT_MARK = "文件本身很可能已损坏"
 GRAB_READ_LIMIT = 15
 # 输出 JPEG 每像素字节数低于此值视为黑场 / 近纯色画面（片头淡入常见），换位置重抽
 DARK_BYTES_PER_PIXEL = 0.02
+# 画面里单一亮度（±6 级）的像素占比达到此值视为厂牌片头 / 导流卡 / 黑场，换位置重抽。
+# 2026-12 用 1 万张库内截帧标定：片头卡 0.72~0.99，正片（含黑底棚拍、竖屏黑边）最高 0.70
+CARD_SHARE = 0.71
+# 已出图但都不合格时最多抽几张，之后在已有的里面挑最好的，避免整片偏暗的视频反复读取
+MAX_REJECTED = 3
 # 直链复核前的间隔（秒），与 115 单 Cookie 流控底线一致
 HTTP_FALLBACK_DELAY = 2.0
 
@@ -427,6 +432,43 @@ def _looks_dark(size: int, video: Dict) -> bool:
     else:
         pixels = 1080 * 1080
     return size < pixels * DARK_BYTES_PER_PIXEL
+
+
+def _dominant_share(path: str) -> float:
+    """画面中占比最大的亮度区间（13 级宽）的像素比例，0~1；读不出来返回 0（当作正常画面）"""
+    try:
+        res = subprocess.run(['ffmpeg', '-hide_banner', '-nostdin', '-v', 'error', '-i', path,
+                              '-vf', 'scale=160:160:flags=area,format=gray', '-frames:v', '1', '-f', 'rawvideo', '-'],
+                             capture_output=True, timeout=15)
+    except (OSError, subprocess.SubprocessError):
+        return 0.0
+    if not res.stdout:
+        return 0.0
+    hist = [0] * 256
+    for level in res.stdout:
+        hist[level] += 1
+    return max(sum(hist[max(0, i - 6):i + 7]) for i in range(256)) / len(res.stdout)
+
+
+def cover_positions(duration: float, ext: str = "", seek_sec: int = 0) -> List[int]:
+    """封面截取时间点（秒），按优先级排列；前一个截到片头卡 / 黑场时换下一个。
+
+    只由时长决定：同一部片的不同清晰度版本会截到同一画面，可直接拿封面比对重复。
+    """
+    if seek_sec > 0:
+        return [int(seek_sec)]
+    if duration > 600:
+        # 片头厂牌动画、广告卡、预告混剪都在开头：第一张取 10% 处，最早 60 秒、最晚 10 分钟。
+        # -ss 在 -i 之前，按索引直接跳转，不会从头拉取；设上限是照顾没有索引的 TS / 录播
+        points = [min(max(duration * 0.1, 60), 600), min(duration * 0.3, 1800), min(duration * 0.5, 3600)]
+    elif duration > 10:
+        points = [duration / 2, duration / 4, duration * 3 / 4]
+    else:
+        points = [min(3, duration / 2)]
+    if ext == '.webm':
+        # webm 常没有 Cues 索引，往后跳要顺序读：先试片头
+        points.insert(0, 3)
+    return list(dict.fromkeys(max(0, int(p)) for p in points))
 
 
 def _remove_quiet(path: str):
@@ -490,24 +532,10 @@ def extract_cover_by_cd2(
             if not media_info.get("duration"):
                 media_info["duration"] = 60.0
 
-        # 2. 截取点策略（超长直播/大文件保护）：
-        # 对于超长录播 (>10分钟 / 600秒)，坚决不要 seek 到几个小时的中间去拉取数 GB 远端数据，极易触发跨洋超时
-        # 统一截取片头 3-15 秒（精彩开场），秒级出图且零流量浪费
+        # 2. 截取点策略：见 cover_positions
         ext = os.path.splitext(host_target)[1].lower()
-        real_duration = media_info.get("duration", 0.0)
-        
-        if seek_sec > 0:
-            target_seek = seek_sec
-        elif ext == '.webm':
-            target_seek = 3
-        elif real_duration > 600:
-            # 录播长视频：截取第 10 秒
-            target_seek = 10
-        elif real_duration > 10:
-            target_seek = int(real_duration / 2)
-        else:
-            # 短视频
-            target_seek = max(0, min(3, int(real_duration / 2)))
+        positions = cover_positions(media_info.get("duration", 0.0), ext, seek_sec)
+        target_seek = positions[0]
 
         v = media_info.get("video", {})
         diagnostic["media"] = describe_media(media_info)
@@ -523,10 +551,12 @@ def extract_cover_by_cd2(
 
         # 3. 降权抽帧；8K / 超高码率放宽超时
         grab_timeout = max(timeout_sec, HEAVY_TIMEOUT) if heavy else timeout_sec
-        # 依次：目标点关键帧（最快）→ 目标点全帧（关键帧是片头黑场时）→ 片头全帧（关键帧标记异常时）
-        attempts = [(target_seek, True), (target_seek, False)] + ([(0, False)] if target_seek > 0 else [])
+        # 依次：各截取点关键帧（最快）→ 首选点全帧（关键帧标记异常时）→ 第 10 秒 / 片头全帧（往后跳读失败时）
+        attempts = [(p, True) for p in positions] + [(target_seek, False)]
+        attempts += [(p, False) for p in (10, 0) if p < target_seek]
         errors = [f"{NO_VIDEO_MARK}"] if no_video else []
-        tries = []          # (路径, 大小)：画面过暗时先留着，全部尝试后取最大的
+        tries = []
+        rejected = []       # (单色占比, 文件大小, 路径)：片头卡 / 过暗的先留着，全部尝试后取最好的
         chosen = None
         for i, (seek, key_only) in enumerate([] if no_video else attempts):
             out = f"{poster_path}.try{i}.jpg"
@@ -534,10 +564,15 @@ def extract_cover_by_cd2(
             got, err = _grab_frame(host_target, out, seek, max_threads, grab_timeout, key_only)
             label = f"seek={seek}s{'' if key_only else '(全帧)'}"
             if got:
-                if not _looks_dark(os.path.getsize(out), v):
+                size = os.path.getsize(out)
+                share = _dominant_share(out)
+                if share < CARD_SHARE and not _looks_dark(size, v):
                     chosen = out
                     break
-                errors.append(f"{label}: 画面过暗/近纯色，换位置重抽")
+                rejected.append((share, size, out))
+                errors.append(f"{label}: 片头卡/过暗（单色占 {share:.0%}），换位置重抽")
+                if len(rejected) >= MAX_REJECTED:
+                    break
                 continue
             errors.append(f"{label}: {err}")
             if any(k in err for k in _BITSTREAM_ERRORS):
@@ -554,11 +589,9 @@ def extract_cover_by_cd2(
             # 读取超时说明 CD2 拉取过慢，再换位置重试只会叠加等待
             if err.startswith("超时") and sum(1 for e in errors if "超时" in e) >= 2:
                 break
-        if chosen is None:
-            produced = [p for p in tries if os.path.exists(p) and os.path.getsize(p) > 1000]
-            if produced:
-                # 所有位置都偏暗：取信息量最大的一张，好过没有封面
-                chosen = max(produced, key=os.path.getsize)
+        if chosen is None and rejected:
+            # 所有位置都不理想：取单色占比最低（并列时信息量最大）的一张，好过没有封面
+            chosen = min(rejected, key=lambda r: (round(r[0], 2), -r[1]))[2]
         joined = " | ".join(errors)
         bitstream_bad = chosen is None and any(k in joined for k in _BITSTREAM_ERRORS)
         if (chosen is None and not bitstream_bad and target_path.startswith(("http://", "https://"))

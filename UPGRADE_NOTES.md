@@ -152,6 +152,13 @@
 - 新增 `engine/ai_repair.py` 和 `POST /api/ai/repair_nfo?category=a,b&limit=N`（category 留空表示全部专区）。它找出带 `<tag>AI待补</tag>` 的兜底 NFO（SSHFS 上会穿透到远端 grep），用同一套 prompt 重新请求 AI，原地只改标题/简介/标签，工作室、类型和音视频流信息保留。全部修好的台账批次在 `ai_failure_batches.json` 里标记为 `repaired`。进度见 `/api/status` 的 `ai_repair` 字段。只调用 AI 接口，不读 115。
 - 回归测试：`tests/test_ai_repair.py`。
 
+**封面截取点后移，自动避开厂牌片头（2026-12-23）**
+- 以前长于 10 分钟的片固定截第 10 秒，常截到 Pornhub / CamWhores / 赞助广告等片头卡。现在由 `cover_positions(时长)` 给出候选点：长片 10%（60~600 秒之间）→ 30% → 50%；10 秒~10 分钟的片仍先截正中，再试 25% / 75%；`.webm` 仍先试第 3 秒。
+- 截取点只由时长决定，同一部片的不同清晰度版本会截到同一画面，可以拿封面比对重复。注意：旧封面（第 10 秒）和新封面不在同一时间点，长片新旧之间不能直接比。
+- `_dominant_share` 计算画面里单一亮度的像素占比，≥ `CARD_SHARE`(0.71) 判为片头卡 / 黑场，换下一个点；最多出图 `MAX_REJECTED`(3) 张，都不合格时取占比最低的一张。往后跳读失败时仍会退回第 10 秒和片头。
+- 耗时：23 上实测 mp4 / ts / mkv / mov / wmv 共 13 个文件（含 4K），探针加截帧每个 3~7 秒，与截第 10 秒相当。
+- 只影响新截的封面，已有封面不会自动重截。回归测试：`tests/test_cover_positions.py`。
+
 ## 四、已知限制
 
 1. 专区治理（`/api/categories`）只覆盖 `<default_output>/成人` 下的子目录；其他对账任务只做 STRM 对账。
